@@ -18,9 +18,9 @@ java {
 }
 
 repositories {
+    // 国内镜像优先（依赖下载更快），失败时回落到 Maven Central
+    maven { url = uri("https://maven.aliyun.com/repository/public") }
     mavenCentral()
-    // 国内镜像可选：
-    // maven { url = uri("https://maven.aliyun.com/repository/public") }
 }
 
 dependencies {

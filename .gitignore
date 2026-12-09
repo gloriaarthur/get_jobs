@@ -73,3 +73,6 @@ browser-data/
 docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# 本机启动日志
+bootrun.log
