@@ -51,6 +51,12 @@ public class BossConfigEntity {
     private String repeatChatMessages;
     /** 是否过滤不在线HR（1=启用，0=关闭） */
     private Integer filterDeadHr;
+    /** 优先城市（逗号分隔的中文名，如 "上海,杭州,苏州,南京,深圳"），按此顺序优先投递 */
+    private String preferredCities;
+    /** 每个「城市×关键词」组合最多投递几个岗位，默认 3 */
+    private Integer maxDeliverPerPair;
+    /** 每日投递上限（当天累计达到后自动停止），默认 150；0 表示不限制 */
+    private Integer maxDailyDeliver;
     /** HR不在线状态列表（逗号或括号列表） */
     private String deadStatus;
     /** 创建时间 */

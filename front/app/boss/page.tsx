@@ -37,6 +37,9 @@ interface BossConfig {
   repeatChatMessages?: string
   filterDeadHr?: number
   deadStatus?: string
+  preferredCities?: string
+  maxDeliverPerPair?: number
+  maxDailyDeliver?: number
 }
 
 interface BossOption {
@@ -910,6 +913,52 @@ export default function BossPage() {
                     ))}
                 </Select>
                 <p className="text-xs text-muted-foreground">目标工作城市（按设定顺序显示）</p>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="preferredCities">优先城市</Label>
+                <Input
+                  id="preferredCities"
+                  value={config.preferredCities ?? ''}
+                  onChange={(e) => setConfig({ ...config, preferredCities: e.target.value })}
+                  placeholder="上海,杭州,苏州,南京,深圳"
+                />
+                <p className="text-xs text-muted-foreground">
+                  逗号分隔的中文城市名，按此顺序优先投递。留空则只按上面选的工作城市搜。
+                  说明：Boss 的「全国」搜索会被账号当前定位城市主导（实测投出去 86 个杭州、外地只有 2 个），
+                  所以真正的「城市不限」要靠这里逐个城市搜；「全国」会排在这些城市之后，
+                  并且会跳过已经在优先城市里投过的岗位。
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="maxDeliverPerPair">单组合投递上限</Label>
+                <Input
+                  id="maxDeliverPerPair"
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={String(config.maxDeliverPerPair ?? 3)}
+                  onChange={(e) => setConfig({ ...config, maxDeliverPerPair: Number(e.target.value) })}
+                />
+                <p className="text-xs text-muted-foreground">
+                  每个「城市 × 关键词」组合最多投递几个岗位。设小一点可以把每日额度摊到更多城市和关键词上。
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="maxDailyDeliver">每日投递上限</Label>
+                <Input
+                  id="maxDailyDeliver"
+                  type="number"
+                  min={0}
+                  max={500}
+                  value={String(config.maxDailyDeliver ?? 150)}
+                  onChange={(e) => setConfig({ ...config, maxDailyDeliver: Number(e.target.value) })}
+                />
+                <p className="text-xs text-muted-foreground">
+                  当天累计投递达到这个数就自动停止（0 表示不限制）。Boss 单账号每天打招呼次数有限，超了会被风控。
+                </p>
               </div>
 
               <div className="space-y-2">

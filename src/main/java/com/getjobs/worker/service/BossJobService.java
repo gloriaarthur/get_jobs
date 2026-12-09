@@ -90,6 +90,13 @@ public class BossJobService implements JobPlatformService {
             boss.setConfig(config);
             boss.setProgressCallback(bossCallback);
             boss.setShouldStopCallback(this::shouldStop);
+            // 浏览器被手动关掉或崩溃后，Worker 手里那个 Page 就成了僵尸引用，
+            // 后续每个关键词都会报 TargetClosedError。这里给一条重建通道，
+            // 让 Worker 能在浏览器挂掉后自愈，而不是整轮任务作废。
+            boss.setPageSupplier(() -> {
+                playwrightManager.ensureReady();
+                return playwrightManager.getBossPage();
+            });
             boss.prepare();
 
             // 整个投递流程必须跑在 Playwright 专用线程上。

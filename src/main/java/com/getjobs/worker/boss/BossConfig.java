@@ -123,4 +123,18 @@ public class BossConfig {
      * HR未上线状态
      */
     private List<String> deadStatus;
+
+    /**
+     * 优先城市（中文名列表）。
+     * <p>
+     * Boss 的「全国」搜索会被账号当前定位城市主导（实测投出去 86 个杭州、只有 1 个外地），
+     * 所以真正做到「城市不限」只能按城市逐个搜：先搜这些优先城市，再搜「全国」兜底。
+     */
+    private List<String> preferredCities;
+
+    /** 每个「城市×关键词」组合最多投递几个岗位 */
+    private Integer maxDeliverPerPair;
+
+    /** 每日投递上限（0 = 不限制） */
+    private Integer maxDailyDeliver;
 }

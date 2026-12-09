@@ -12,7 +12,7 @@
       "salary": "[20-50K]",
       "scale": "[20-99人,100-499人,500-999人,1000-9999人,10000人以上]",
       "stage": "[不限,不限]",
-      "say_hi": "您好,我有8年工作经验,还有AIGC大模型、Java,Python,Golang和运维的相关经验,希望应聘这个岗位,期待可以与您进一步沟通,谢谢！",
+      "say_hi": "你好，我是应届港硕，可以毛遂自荐一下嘛？,谢谢！",
       "expected_salary_min": 15,
       "expected_salary_max": 25,
       "enable_ai": 1,
@@ -20,7 +20,10 @@
       "filter_dead_hr": 1,
       "dead_status": "[\"2周内活跃\",\"本月活跃\",\"2月内活跃\",\"半年前活跃\"]",
       "allow_repeat_chat": 0,
-      "repeat_chat_messages": null
+      "repeat_chat_messages": null,
+      "preferred_cities": "上海,杭州,苏州,南京,深圳",
+      "max_deliver_per_pair": 3,
+      "max_daily_deliver": 150
     }
   ],
   "liepin_config": [

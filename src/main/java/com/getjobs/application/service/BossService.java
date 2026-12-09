@@ -71,6 +71,18 @@ public class BossService {
             if (tableExists && !names.contains("repeat_chat_messages")) {
                 statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN repeat_chat_messages TEXT");
             }
+            if (tableExists && !names.contains("preferred_cities")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN preferred_cities TEXT");
+                log.info("已添加Boss优先城市配置列");
+            }
+            if (tableExists && !names.contains("max_deliver_per_pair")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN max_deliver_per_pair INTEGER NOT NULL DEFAULT 3");
+                log.info("已添加Boss单组合投递上限列，默认 3");
+            }
+            if (tableExists && !names.contains("max_daily_deliver")) {
+                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN max_daily_deliver INTEGER NOT NULL DEFAULT 150");
+                log.info("已添加Boss每日投递上限列，默认 150");
+            }
         } catch (java.sql.SQLException e) {
             throw new IllegalStateException("无法初始化Boss重复沟通配置", e);
         }
@@ -174,6 +186,34 @@ public class BossService {
         return entity != null ? entity.getCode() : "0";
     }
 
+    /**
+     * 根据城市编码反查中文名（用于日志与「全国」判定）。
+     */
+    public String getCityNameByCode(String code) {
+        if (code == null || code.isBlank()) {
+            return "";
+        }
+        BossOptionEntity entity = getOptionByTypeAndCode("city", code);
+        return entity != null && entity.getName() != null ? entity.getName() : "";
+    }
+
+    /**
+     * 统计今天已经投递出去多少个岗位。
+     * <p>
+     * Boss 对单个账号的每日打招呼次数有上限（约 150 次），超了会被风控甚至封号，
+     * 所以一轮任务开始前先看看今天已经用掉多少，剩下的额度才继续投。
+     */
+    public int countDeliveredToday() {
+        try (Connection conn = dataSource.getConnection()) {
+            String today = java.time.LocalDate.now().toString();
+            return (int) scalarCount(conn,
+                    "SELECT COUNT(*) FROM boss_data WHERE delivery_status='已投递' AND created_at >= '" + today + "'");
+        } catch (Exception e) {
+            log.warn("统计今日投递数量失败：{}", e.getMessage());
+            return 0;
+        }
+    }
+
     // ==================== Industry相关方法 ====================
 
     /**
@@ -271,6 +311,9 @@ public class BossService {
         if (partial.getAllowRepeatChat() != null) existing.setAllowRepeatChat(partial.getAllowRepeatChat());
         if (partial.getRepeatChatMessages() != null) existing.setRepeatChatMessages(partial.getRepeatChatMessages());
         if (partial.getWaitTime() != null) existing.setWaitTime(partial.getWaitTime());
+        if (partial.getPreferredCities() != null) existing.setPreferredCities(partial.getPreferredCities());
+        if (partial.getMaxDeliverPerPair() != null) existing.setMaxDeliverPerPair(partial.getMaxDeliverPerPair());
+        if (partial.getMaxDailyDeliver() != null) existing.setMaxDailyDeliver(partial.getMaxDailyDeliver());
 
         if (partial.getKeywords() != null) existing.setKeywords(partial.getKeywords());
         if (partial.getCityCode() != null) existing.setCityCode(partial.getCityCode());
@@ -367,6 +410,11 @@ public class BossService {
 
         // HR不在线状态（括号列表字符串）
         config.setDeadStatus(parseListString(entity.getDeadStatus()));
+
+        // 优先城市：逗号分隔的中文名，例如 "上海,杭州,苏州,南京,深圳"
+        config.setPreferredCities(parseListString(entity.getPreferredCities()));
+        config.setMaxDeliverPerPair(entity.getMaxDeliverPerPair() != null ? entity.getMaxDeliverPerPair() : 3);
+        config.setMaxDailyDeliver(entity.getMaxDailyDeliver() != null ? entity.getMaxDailyDeliver() : 150);
 
         log.info("已从 boss_config 加载Boss配置，并完成括号列表解析");
         return config;

@@ -61,6 +61,14 @@ public class Boss {
     private ProgressCallback progressCallback;
     @Setter
     private Supplier<Boolean> shouldStopCallback;
+    /**
+     * 取一个新的 Boss 页面（浏览器被关掉后用来重建）。
+     * <p>
+     * 由 BossJobService 注入：先让 PlaywrightManager.ensureReady() 必要时重建浏览器，
+     * 再把新的 Page 交回来。没有它，浏览器一被关掉，这一轮剩下的关键词就全废了。
+     */
+    @Setter
+    private Supplier<Page> pageSupplier;
 
     private final List<Job> resultList = new ArrayList<>();
 
@@ -109,15 +117,26 @@ public class Boss {
      * 执行投递
      */
     public int execute() {
-        for (String cityCode : config.getCityCode()) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
-                break;
-            }
-            postJobByCity(cityCode);
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
-                break;
+        List<SearchTarget> targets = buildSearchTargets();
+        List<String> keywords = config.getKeywords() == null ? List.of() : config.getKeywords();
+        if (targets.isEmpty() || keywords.isEmpty()) {
+            log.warn("搜索目标为空（城市 {} 个 / 关键词 {} 个），任务直接结束", targets.size(), keywords.size());
+            return 0;
+        }
+        log.info("投递计划：{} 个城市 × {} 个关键词 = {} 个搜索组合，单组合最多投递 {} 个，今日已投递 {} 个",
+                targets.size(), keywords.size(), targets.size() * keywords.size(),
+                perPairLimit(), bossService.countDeliveredToday());
+        for (String keyword : rotateKeywords(keywords)) {
+            for (SearchTarget target : targets) {
+                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                    progressCallback.accept("用户取消投递", 0, 0);
+                    return resultList.size();
+                }
+                if (dailyQuotaReached()) {
+                    progressCallback.accept("已达今日投递上限，停止投递", 0, 0);
+                    return resultList.size();
+                }
+                postJobByCity(target, keyword);
             }
         }
         return resultList.size();
@@ -224,24 +243,35 @@ public class Boss {
         return result;
     }
 
-    private void postJobByCity(String cityCode) {
+    private void postJobByCity(SearchTarget target, String keyword) {
+        postJobByCity(target, keyword, 0);
+    }
+
+    /**
+     * 投递一个「城市 × 关键词」组合。
+     * <p>
+     * attempt &gt; 0 表示浏览器被关掉后重建浏览器重试，只允许重来一次。
+     */
+    private void postJobByCity(SearchTarget target, String keyword, int attempt) {
+        String cityCode = target.cityCode();
         String searchUrl = getSearchUrl(cityCode);
-        for (String keyword : config.getKeywords()) {
-            // 检查是否需要停止
-            if (shouldStopCallback.get()) {
-                progressCallback.accept("用户取消投递", 0, 0);
-                return;
-            }
+        // 检查是否需要停止
+        if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+            progressCallback.accept("用户取消投递", 0, 0);
+            return;
+        }
 
-            int postCount = 0;
-            // 使用 URLEncoder 对关键词进行编码
-            String encodedKeyword = URLEncoder.encode(keyword, StandardCharsets.UTF_8);
+        int postCount = 0;
+        // 使用 URLEncoder 对关键词进行编码
+        String encodedKeyword = URLEncoder.encode(keyword, StandardCharsets.UTF_8);
 
-            String url = searchUrl + (searchUrl.contains("?") ? "&" : "?") + "query=" + encodedKeyword;
-            // 单个关键词失败不该让整个投递任务中止，下面整段都包在 try 里
-            try {
-            // 进列表页 + 等列表渲染，整段带重试
-            openJobListWithRetry(keyword, url, cityCode);
+        String url = searchUrl + (searchUrl.contains("?") ? "&" : "?") + "query=" + encodedKeyword;
+        // 单个组合失败不该让整个投递任务中止，下面整段都包在 try 里
+        try {
+        // 进列表页 + 等列表渲染，整段带重试
+        openJobListWithRetry(keyword, url, cityCode);
+        // 把实际落地地址打出来：Boss 落地后会改写地址栏，靠这个才能确认关键词真的生效了
+        log.info("【{}·{}】已打开岗位列表：{}", target.cityName(), keyword, safeUrl());
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
             int lastCount = -1;
@@ -277,10 +307,20 @@ public class Boss {
                     }
                     // 按视口高度的90%渐进滚动，触发懒加载
                     page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 1.5))");
+                    // Boss 的懒加载是异步的，滚完立刻数卡片永远数不到新岗位。
+                    // 原来越滚越快（0.5 秒就放弃），结果每个城市只拿到首屏 15 个岗位就收工。
+                    PlaywrightUtil.sleep(1);
 
                     // 获取卡片数量变化，判断是否需要强制触底
                     Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
                     int currentCount = cardsProbe.count();
+                    // 本次只需要这么多岗位：够了就停。
+                    // 把整页 300 个都翻出来既慢又费风控额度，而单个组合本来就只投那么几个。
+                    if (currentCount >= scanLimit()) {
+                        log.info("【{}】已加载 {} 个岗位，达到本次需要的数量，停止滚动", keyword, currentCount);
+                        loadedAll = true;
+                        break;
+                    }
                     if (currentCount == lastCount) {
                         stableTries++;
                     } else {
@@ -294,7 +334,7 @@ public class Boss {
                     }
                     // 强制触底之后仍然连着好几轮没有新岗位，就认定加载完了。
                     // 不能只靠 footer —— Boss 有些版式根本没有 #footer，只等它就是死循环。
-                    if (stableTries >= 8) {
+                    if (stableTries >= 15) {
                         log.info("【{}】连续 {} 轮没有新增岗位，判定已加载完毕", keyword, stableTries);
                         loadedAll = true;
                         break;
@@ -326,7 +366,15 @@ public class Boss {
             // 3. 逐个遍历所有岗位
             Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
             int count = cards.count();
+            int scanned = 0;
             for (int i = 0; i < count; i++) {
+                // 本次只翻这么多张卡片就收手：单个组合本来就只投那么几个，
+                // 翻满 300 张只会把时间耗光，还会把 Boss 的风控额度提前烧掉。
+                if (scanned >= scanLimit()) {
+                    log.info("【{}·{}】已检查 {} 张卡片，达到本次上限，停止遍历", target.cityName(), keyword, scanned);
+                    break;
+                }
+                scanned++;
                 // 检查是否需要停止
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     progressCallback.accept("用户取消投递", i, count);
@@ -335,6 +383,18 @@ public class Boss {
 
                 // 重新获取卡片，避免元素过期
                 cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+
+                // 「全国」这一轮里，属于优先城市（江浙沪/深圳等）的岗位，前面已经按城市单独搜过一遍了，
+                // 再投一遍就是重复。直接从卡片上读出工作地判断并跳过，不浪费每日额度。
+                if (target.nationwide()) {
+                    String cardArea = readCardArea(cards, i);
+                    String covered = matchedPreferredCity(cardArea);
+                    if (covered != null) {
+                        log.info("被跳过：工作地属于优先城市[{}]，已在该城市单独投递过 | 区域：{}", covered, cardArea);
+                        continue;
+                    }
+                }
+
                 // 在点击卡片时同步等待岗位详情接口返回，随后解析并入库
                 Response detailResp = null;
                 try {
@@ -448,8 +508,16 @@ public class Boss {
 
                 // 输出
                 progressCallback.accept("正在投递：" + jobName, i + 1, count);
-                if (resumeSubmission(keyword, job)) {
+                boolean delivered = resumeSubmission(keyword, job);
+                if (delivered) {
                     postCount++;
+                    // 单个「城市 × 关键词」组合的投递上限。
+                    // 不设上限的话，头几个组合就把每日额度用光，后面的城市和关键词一个都轮不到。
+                    int limit = perPairLimit();
+                    if (postCount >= limit) {
+                        log.info("【{}·{}】已达单组合投递上限({})，本组合到此为止", target.cityName(), keyword, limit);
+                        break;
+                    }
                 }
 
                 // 为避免点击下面的卡片触发页面刷新：在点击5个卡片之后，每次点击后适度下滑
@@ -461,7 +529,7 @@ public class Boss {
                 } catch (Throwable ignore) {}
 
                 // 按 wait_time 降速，别把风控刷出来
-                pauseBetweenJobs();
+                pauseBetweenJobs(delivered);
 
                 // 停顿期间可能已经被弹到安全验证页，发现了就停下来等人工过验证，
                 // 而不是继续闷头点下去（继续点只会让后面的关键词全部失败）
@@ -473,13 +541,225 @@ public class Boss {
                     waitForSliderVerify(page);
                 }
             }
-            log.info("【{}】岗位已投递完毕！已投递岗位数量:{}", keyword, postCount);
-            } catch (Exception e) {
-                log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
-                if (progressCallback != null) {
-                    progressCallback.accept("关键词[" + keyword + "]失败已跳过：" + e.getMessage(), 0, 0);
+            log.info("【{}·{}】岗位已投递完毕！已投递岗位数量:{}", target.cityName(), keyword, postCount);
+        } catch (Exception e) {
+            // 浏览器/标签页被手动关掉或崩溃：重建浏览器后把这一组重来一次。
+            // 不做这一步的话，后面所有关键词都会因为拿着一个已失效的 page 而全军覆没
+            // （实测：浏览器一关，剩下 8 个关键词每个空转 45 秒，全部报"岗位列表始终未出现"）。
+            if (isTargetClosedError(e) && attempt < 1 && ensurePageAlive()) {
+                log.warn("【{}·{}】浏览器已被关闭，已重建浏览器并重试该组合", target.cityName(), keyword);
+                postJobByCity(target, keyword, attempt + 1);
+                return;
+            }
+            log.error("【{}·{}】处理失败，跳过该组合继续下一个：{}", target.cityName(), keyword, e.getMessage(), e);
+            if (progressCallback != null) {
+                progressCallback.accept("[" + target.cityName() + "·" + keyword + "]失败已跳过：" + e.getMessage(), 0, 0);
+            }
+        }
+    }
+
+    /**
+     * 按当天已投递数量轮转关键词顺序。
+     * <p>
+     * 每天的打招呼额度是固定的，而关键词是按顺序跑的：
+     * 不轮转的话，第一天额度全被头几个关键词吃掉，
+     * 后面的关键词（外贸、供应链、跨境电商运营……）永远轮不到。
+     * 用"当天已投递数 ÷ 单组合上限"算出起点偏移，每跑一轮就换一个关键词打头。
+     */
+    private List<String> rotateKeywords(List<String> keywords) {
+        if (keywords == null || keywords.size() <= 1) {
+            return keywords == null ? List.of() : keywords;
+        }
+        int today = bossService.countDeliveredToday();
+        int offset = (today / Math.max(1, perPairLimit())) % keywords.size();
+        if (offset == 0) {
+            return keywords;
+        }
+        List<String> rotated = new ArrayList<>(keywords.subList(offset, keywords.size()));
+        rotated.addAll(keywords.subList(0, offset));
+        log.info("今日已投递 {} 个，关键词起点轮转 {} 位：{}", today, offset, rotated);
+        return rotated;
+    }
+
+    /**
+     * 一个搜索目标：某个城市（用 code 拼进 URL）下的所有关键词。
+     *
+     * @param cityCode   Boss 城市编码
+     * @param cityName   中文名（用于日志）
+     * @param nationwide 是否是「全国」这一档（全国轮里要跳过优先城市投过的岗位）
+     */
+    private record SearchTarget(String cityCode, String cityName, boolean nationwide) {
+    }
+
+    /** Boss 的「全国」城市编码 */
+    private static final String NATIONWIDE_CITY_CODE = "100010000";
+
+    /**
+     * 组装搜索目标列表：优先城市排在前面，面板里配置的城市（含「全国」兜底）排在后面。
+     * <p>
+     * Boss 的「全国」搜索会被账号当前定位城市主导（实测投出去 86 个杭州、外地只有 2 个），
+     * 真正做到"城市不限"只能按城市逐个搜。
+     */
+    private List<SearchTarget> buildSearchTargets() {
+        List<SearchTarget> targets = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String name : preferredCityNames()) {
+            String code = bossService.getCityCodeByName(name);
+            if (code == null || code.isBlank() || com.getjobs.worker.utils.Constant.UNLIMITED_CODE.equals(code)) {
+                log.warn("优先城市[{}]在Boss城市表里查不到，已跳过", name);
+                continue;
+            }
+            if (seen.add(code)) {
+                targets.add(new SearchTarget(code, name, false));
+            }
+        }
+        List<String> configured = config.getCityCode() == null ? List.of() : config.getCityCode();
+        for (String code : configured) {
+            if (code == null || code.isBlank()) {
+                continue;
+            }
+            String name = bossService.getCityNameByCode(code);
+            boolean nationwide = NATIONWIDE_CITY_CODE.equals(code) || "全国".equals(name);
+            if (seen.add(code)) {
+                targets.add(new SearchTarget(code, name.isBlank() ? code : name, nationwide));
+            }
+        }
+        return targets;
+    }
+
+    /** 优先城市中文名列表 */
+    private List<String> preferredCityNames() {
+        List<String> names = config.getPreferredCities();
+        if (names == null) {
+            return List.of();
+        }
+        return names.stream().filter(n -> n != null && !n.isBlank()).toList();
+    }
+
+    /**
+     * 单个「城市 × 关键词」组合最多检查多少张岗位卡片。
+     * <p>
+     * 投递上限的 5 倍（至少 10 张）：够找到几个能投的，又不至于把整页都翻一遍。
+     */
+    private int scanLimit() {
+        return Math.max(perPairLimit() * 5, 10);
+    }
+
+    /** 单个「城市 × 关键词」组合的投递上限 */
+    private int perPairLimit() {
+        Integer limit = config.getMaxDeliverPerPair();
+        return limit == null || limit <= 0 ? 3 : limit;
+    }
+
+    /** 今日投递是否已达上限（Boss 单账号每天打招呼次数有限，超了会被风控） */
+    private boolean dailyQuotaReached() {
+        Integer limit = config.getMaxDailyDeliver();
+        if (limit == null || limit <= 0) {
+            return false;
+        }
+        int today = bossService.countDeliveredToday();
+        if (today >= limit) {
+            log.info("今日投递数量({})已达上限({})，停止投递", today, limit);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 读出岗位卡片上的工作地区域文本。
+     */
+    private String readCardArea(Locator cards, int index) {
+        try {
+            Locator card = cards.nth(index);
+            String[] selectors = {JOB_AREA, "[class*='job-area']", "[class*='company-location']", "[class*='job-area-text']"};
+            for (String selector : selectors) {
+                try {
+                    Locator loc = card.locator(selector).first();
+                    if (loc.count() > 0) {
+                        String text = loc.innerText();
+                        if (text != null && !text.isBlank()) {
+                            return text.trim();
+                        }
+                    }
+                } catch (Exception ignore) {
                 }
             }
+        } catch (Exception ignore) {
+        }
+        return "";
+    }
+
+    /**
+     * 判断一个区域文本是否落在优先城市里，返回命中的城市名（没命中返回 null）。
+     */
+    private String matchedPreferredCity(String area) {
+        if (area == null || area.isBlank()) {
+            return null;
+        }
+        for (String name : preferredCityNames()) {
+            if (area.contains(name)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    /** 当前页面是否已经关闭（用户手动关窗口 / Chrome 崩溃） */
+    private boolean isPageClosed() {
+        if (page == null) {
+            return true;
+        }
+        try {
+            return page.isClosed();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * 判断异常是不是"页面/浏览器已经关闭"造成的。
+     */
+    private static boolean isTargetClosedError(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("Target page, context or browser has been closed")
+                    || msg.contains("TargetClosedError")
+                    || msg.contains("Target closed")
+                    || msg.contains("browser has been closed")
+                    || msg.contains("Page closed"))) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * 确认页面还活着；已经死了就重建浏览器并换上新的页面。
+     *
+     * @return true 表示现在有一个可用的页面
+     */
+    private boolean ensurePageAlive() {
+        if (page != null && !isPageClosed()) {
+            return true;
+        }
+        if (pageSupplier == null) {
+            log.error("页面已关闭，且没有可用的重建入口，无法继续投递");
+            return false;
+        }
+        try {
+            Page fresh = pageSupplier.get();
+            if (fresh == null || fresh.isClosed()) {
+                log.error("重建浏览器后仍未拿到可用页面");
+                return false;
+            }
+            this.page = fresh;
+            log.info("浏览器已重建，已切换到新的页面继续投递");
+            return true;
+        } catch (Exception e) {
+            log.error("重建浏览器失败：{}", e.getMessage());
+            return false;
         }
     }
 
@@ -883,6 +1163,10 @@ public class Boss {
         // 试三轮的话一个关键词失败要耗掉好几分钟，界面上看着就是"卡住不动"
         RuntimeException last = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
+            // 页面已死就别再试了，直接抛给上层去重建浏览器
+            if (isPageClosed()) {
+                throw new IllegalStateException("Target page, context or browser has been closed：浏览器已关闭，无法进入岗位列表");
+            }
             try {
                 openJobList(keyword, targetUrl, cityCode);
                 waitForJobList();
@@ -937,6 +1221,10 @@ public class Boss {
                 "li.job-card-wrapper");
 
         for (int attempt = 1; attempt <= 3; attempt++) {
+            // 浏览器已经被关掉时，等待再久也不会出现列表，直接失败让上层重建浏览器
+            if (isPageClosed()) {
+                throw new IllegalStateException("Target page, context or browser has been closed：浏览器已关闭，无法继续等待岗位列表");
+            }
             try {
                 page.waitForSelector(containers,
                         new Page.WaitForSelectorOptions().setTimeout(15_000));
@@ -1776,15 +2064,19 @@ public class Boss {
      * 正常模式在 [wait_time/2, wait_time] 之间随机，避免固定节奏本身成为特征；
      * 调试模式固定用最大值 wait_time，方便观察。
      */
-    private void pauseBetweenJobs() {
+    private void pauseBetweenJobs(boolean delivered) {
         int waitTime = resolveWaitTimeSeconds();
         int seconds;
         if (Boolean.TRUE.equals(config.getDebugger())) {
             seconds = waitTime;
-        } else {
+        } else if (delivered) {
             int min = Math.max(1, waitTime / 2);
             seconds = min >= waitTime ? waitTime
                     : ThreadLocalRandom.current().nextInt(min, waitTime + 1);
+        } else {
+            // 没有投出去的岗位只是点开看了一眼，不必停满整个 wait_time；
+            // 但也不能太密集：之前 7 分钟刷 297 个岗位详情就被 Boss 风控拦过。
+            seconds = Math.max(2, waitTime / 2);
         }
         log.debug("岗位间停顿 {} 秒（wait_time={}，debugger={}）", seconds, waitTime, config.getDebugger());
         PlaywrightUtil.sleep(seconds);
