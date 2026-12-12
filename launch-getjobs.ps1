@@ -8,6 +8,7 @@ $panelUrl = 'http://localhost:6866'
 $healthUrl = 'http://localhost:9527/actuator/health'
 $logFile = Join-Path $projectDir 'bootrun.log'
 $startScript = Join-Path $projectDir 'start-local.ps1'
+$powershellExe = Join-Path $PSHOME 'powershell.exe'
 
 function Test-AppRunning {
     try {
@@ -27,25 +28,18 @@ if (Test-AppRunning) {
 Write-Host '正在启动 Get Jobs，首次启动需要几十秒...' -ForegroundColor Cyan
 
 # start-local.ps1 会自动定位 ~/.gradle/jdks 下的 JDK 21 并设置好环境变量
+# 这里交给 cmd 做一次操作系统级别的重定向：子进程的 stdout/stderr 由系统直接写进日志文件，
+# 边跑边写、随时可以 tail。
+# 原来用 Start-Job + ReadToEnd() 缓冲，必须等子进程退出才写文件，
+# 而服务是常驻的、脚本在就绪后立刻 exit 0，结果"启动超时请查看日志"时给的是空文件。
 $psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $startScript + '"'
+$psi.FileName = 'C:\Windows\System32\cmd.exe'
+$psi.Arguments = '/c chcp 65001 >nul & "' + $powershellExe + '" -NoProfile -ExecutionPolicy Bypass -File "' + $startScript + '" > "' + $logFile + '" 2>&1'
 $psi.WorkingDirectory = $projectDir
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
 
-$proc = [System.Diagnostics.Process]::Start($psi)
-
-# 异步把子进程输出落到日志文件（事件回调在脚本退出时不触发，所以用独立后台任务写）
-$logTask = Start-Job -ScriptBlock {
-    param($p, $logPath)
-    $o = $p.StandardOutput.ReadToEnd()
-    $e = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    [System.IO.File]::WriteAllText($logPath, $o + [Environment]::NewLine + $e, (New-Object System.Text.UTF8Encoding($false)))
-} -ArgumentList $proc, $logFile
+[System.Diagnostics.Process]::Start($psi) | Out-Null
 
 # 等待服务就绪（最多等待 240 秒）
 $deadline = (Get-Date).AddSeconds(240)
