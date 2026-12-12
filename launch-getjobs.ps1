@@ -1,4 +1,4 @@
-# 启动 Get Jobs（工作无忧）
+﻿# 启动 Get Jobs（工作无忧）
 # 若服务已在运行，直接打开管理面板；否则后台启动服务并等待就绪后再打开面板。
 # 内部用 .NET ProcessStartInfo 启动，避免 cmd/PowerShell 对含空格路径的参数拆分。
 $ErrorActionPreference = 'SilentlyContinue'
