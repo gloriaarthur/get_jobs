@@ -214,6 +214,27 @@ public class BossService {
         }
     }
 
+    /**
+     * 读取每日投递上限（boss_config.max_daily_deliver）。
+     * <p>
+     * 投递分析页的「今日投递量」卡片要用它来提示还能投多少。
+     *
+     * @return 上限值；表里没有该列或值为 null 时返回 null
+     */
+    public Integer loadDailyQuota() {
+        try (Connection conn = dataSource.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT max_daily_deliver FROM boss_config LIMIT 1")) {
+            if (rs.next()) {
+                int value = rs.getInt(1);
+                return rs.wasNull() ? null : value;
+            }
+        } catch (Exception e) {
+            log.debug("读取每日投递上限失败：{}", e.getMessage());
+        }
+        return null;
+    }
+
     // ==================== Industry相关方法 ====================
 
     /**
@@ -805,6 +826,10 @@ public class BossService {
         public long filtered;
         public long failed;
         public Double avgMonthlyK; // 平均中位数K
+        /** 今日投递量：当天入库且状态为"已投递"的岗位数 */
+        public long todayDelivered;
+        /** 每日投递上限（来自 boss_config.max_daily_deliver），未配置时为 null */
+        public Integer dailyQuota;
     }
 
     /** 通用 name-value 项 */
@@ -874,6 +899,11 @@ public class BossService {
             resp.kpi.pending = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='未投递'");
             resp.kpi.filtered = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='已过滤'");
             resp.kpi.failed = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='投递失败'");
+            // 今日投递量：当天 00:00 之后入库、且状态为"已投递"的岗位
+            resp.kpi.todayDelivered = scalarCount(conn,
+                    "SELECT COUNT(*) FROM boss_data WHERE delivery_status='已投递' AND created_at >= '"
+                            + java.time.LocalDate.now() + "'");
+            resp.kpi.dailyQuota = loadDailyQuota();
 
             // 平均中位数K（忽略面议）
             double sumMedian = 0.0; long countMedian = 0;
@@ -1045,6 +1075,16 @@ public class BossService {
             resp.kpi.filtered = filtered.stream().filter(e -> "已过滤".equals(e.getDeliveryStatus())).count();
             resp.kpi.failed = filtered.stream().filter(e -> "投递失败".equals(e.getDeliveryStatus())).count();
             resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+            // 今日投递量：当天入库且状态为"已投递"的岗位（与当前筛选条件保持一致）
+            java.time.LocalDate today = java.time.LocalDate.now();
+            resp.kpi.todayDelivered = filtered.stream()
+                    .filter(e -> "已投递".equals(e.getDeliveryStatus()))
+                    .filter(e -> {
+                        LocalDateTime t = e.getCreatedAt();
+                        return t != null && t.toLocalDate().equals(today);
+                    })
+                    .count();
+            resp.kpi.dailyQuota = loadDailyQuota();
 
             // Charts - 分组聚合（在内存中统计）
             Map<String, Long> byStatus = filtered.stream()

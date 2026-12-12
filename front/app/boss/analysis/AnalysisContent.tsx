@@ -20,6 +20,8 @@ type StatsResponse = {
     filtered: number
     failed: number
     avgMonthlyK?: number | null
+    todayDelivered?: number
+    dailyQuota?: number | null
   }
   charts: {
     byStatus: NameValue[]
@@ -505,14 +507,20 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
 
   const kpiCards = useMemo(() => {
     const k = stats?.kpi
-    return [
+    const cards: { title: string; value: number; hint?: string }[] = [
       { title: "总岗位数", value: k?.total ?? 0 },
+      {
+        title: "今日投递量",
+        value: k?.todayDelivered ?? 0,
+        hint: k?.dailyQuota ? `上限 ${k.dailyQuota}` : undefined,
+      },
       { title: "已投递", value: k?.delivered ?? 0 },
       { title: "未投递", value: k?.pending ?? 0 },
       { title: "已过滤", value: k?.filtered ?? 0 },
       { title: "投递失败", value: k?.failed ?? 0 },
       { title: "平均月薪(K)", value: k?.avgMonthlyK ?? 0 },
     ]
+    return cards
   }, [stats])
 
   return (
@@ -526,12 +534,13 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
       )}
 
       {/* KPI 卡片 */}
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-4">
         {kpiCards.map((c, idx) => (
           <Card key={idx} className="border">
             <CardHeader>
               <CardTitle className="text-sm">{c.title}</CardTitle>
               <CardDescription className="text-xl font-semibold">{c.value}</CardDescription>
+              {c.hint ? <p className="text-xs text-muted-foreground">{c.hint}</p> : null}
             </CardHeader>
           </Card>
         ))}
